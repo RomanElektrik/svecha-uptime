@@ -1,0 +1,61 @@
+# Проверка «Свечи» снаружи: сайт, API (ИИ-чат, перенос) и страница пожертвований.
+# Каждые 5 минут (GitHub иногда запускает с опозданием). Что-то не отвечает 3 раза подряд —
+# проверка падает, и GitHub присылает письмо владельцу репозитория.
+name: Свеча — сайт отвечает
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: 'Проверить письмо: нарочно уронить проверку'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # только для «оживляющего» коммита раз в 50 дней
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Проверить адреса
+        env:
+          TEST_ALERT: ${{ inputs.test_alert }}
+        run: |
+          check() { # имя, адрес, что должно быть в ответе
+            for i in 1 2 3; do
+              body=$(curl -sS -L --max-time 15 -w '\n%{http_code}' "$2" 2>&1) && code=$(tail -n1 <<<"$body")
+              if [ "${code:-0}" = 200 ] && grep -q -- "$3" <<<"$body"; then echo "✅ $1 — работает"; return 0; fi
+              echo "… $1: попытка $i не прошла (код ${code:-нет ответа})"; sleep 20
+            done
+            echo "❌ $1 НЕ ОТВЕЧАЕТ: $2" | tee -a "$GITHUB_STEP_SUMMARY"; return 1
+          }
+          bad=0
+          check "Сайт svechaapp.ru" "https://svechaapp.ru/" "</html>" || bad=1
+          check "API (ИИ-чат, перенос)" "https://api.svechaapp.ru/health" '"ok"' || bad=1
+          check "Страница пожертвований" "https://svechaapp.ru/donate" "</html>" || bad=1
+          if [ "$TEST_ALERT" = "true" ]; then echo "❌ Тестовое падение — проверяем, что письмо приходит" | tee -a "$GITHUB_STEP_SUMMARY"; bad=1; fi
+          exit $bad
+
+  keepalive:
+    # GitHub отключает расписание в публичном репозитории, если в нём 60 дней нет изменений.
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Пустой коммит раз в 50 дней
+        run: |
+          last=$(git log -1 --format=%ct); now=$(date +%s)
+          if [ $(( (now - last) / 86400 )) -ge 50 ]; then
+            git config user.name "uptime-keepalive"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "keepalive: расписание проверки не отключается" && git push
+          else echo "Последнее изменение $(( (now - last) / 86400 )) дн. назад — ничего не нужно"; fi
